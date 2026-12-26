@@ -102,6 +102,14 @@ class BatchTests(unittest.TestCase):
         self.assertTrue(docs[1]["positions"][-1]["header"])
         self.assertTrue(docs[3]["positions"][0]["header"])
 
+    def test_instance_labels_stay_in_card_order(self):
+        packet = index()
+        packet["labels"] = ["Кассация", "Первая инстанция"]
+        self.assertEqual(batch.catalogue(packet,CASE)["instance_labels"], packet["labels"])
+        packet["labels"].pop()
+        with self.assertRaises(KadError):
+            batch.catalogue(packet,CASE)
+
     def test_page_gap_or_incomplete_instancing(self):
         for dropped in (0, 2):
             packet = index()

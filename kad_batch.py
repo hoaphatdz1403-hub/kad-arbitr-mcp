@@ -75,10 +75,14 @@ def catalogue(packet, number):
     for item in packet["headers"]:
         need(item["instance"] in counts)
         add(item, dict(instance=item["instance"], header=True))
+    labels = packet.get("labels", [""] * len(counts))
+    need(isinstance(labels, list) and len(labels) == len(counts)
+         and all(isinstance(label, str) and len(label) <= 600 for label in labels))
     need(docs, "no_confirmed_documents")
     return dict(
         card_url=card,
         instances=len(counts),
+        instance_labels=labels,
         chronology=pages,
         event_count=sum(x["events"] for x in pages),
         documents=list(docs.values()),

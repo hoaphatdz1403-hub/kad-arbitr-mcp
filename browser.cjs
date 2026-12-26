@@ -280,7 +280,8 @@ async function card(url, expand, page) {
       ok: true,
       page,
       last_page: nums.length ? Math.max(...nums) : null,
-      number: text(document, '.js-case-header-case_num'),
+      number: take('.js-case-header-case_num').map(e => e.innerText.trim())
+        .find(n => /^[АA]\d{1,3}[А-ЯA-Z]?\s*[-–—]\s*\d{1,8}\/\d{4}$/i.test(n)) || '',
       status: text(document, '.b-case-header-desc'),
       source: location.href,
       parties: Object.fromEntries(

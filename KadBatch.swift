@@ -331,9 +331,9 @@ final class CaseBrowser: NSObject, WKNavigationDelegate, WKDownloadDelegate {
     try await load()
     _ = try await observe(
       #"""
-      const heading = els(".js-case-header-case_num")[0]
-      if(heading && num(txt(heading))!==key) return {error:"number_mismatch"}
-      return {ok:!!heading && els(".b-chrono-item-header").length>0}
+      const headings = els(".js-case-header-case_num")
+      if (!headings.length || !els(".b-chrono-item-header").length) return {ok:false}
+      return headings.some(e=>num(txt(e))===key) ? {ok:true} : {error:"number_mismatch"}
       """#)
     phase = "expand"
     try await wait(2500)

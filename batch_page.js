@@ -13,8 +13,10 @@ function check() {
   if ([...alerts].some(e => e.getClientRects().length && getComputedStyle(e).visibility === 'visible' &&
       /ошибк[аи] (?:при )?(?:загруз|получ|выполн)|не удалось (?:загруз|получ|обнов)|попробуйте (?:снова|позже)/i.test(e.innerText || '')))
     fail('unconfirmed');
-  const number = document.querySelector('.js-case-header-case_num')?.innerText || '';
-  if (number.toUpperCase().replace(/^A/,'А').replace(/\s/g,'').replace(/[–—]/g,'-') !== key || location.href!==card)
+  const numbers = [...document.querySelectorAll('.js-case-header-case_num')]
+    .filter(e => e.getClientRects().length && getComputedStyle(e).visibility === 'visible')
+    .map(e => (e.innerText || '').toUpperCase().replace(/^A/,'А').replace(/\s/g,'').replace(/[–—]/g,'-'));
+  if (!numbers.includes(key) || location.href!==card)
     fail('mismatch');
 }
 async function until(fn,seconds) {
@@ -36,7 +38,11 @@ try {
   check();
   const result = await collectChronology({read:observe,until,fail,wait});
   check();
-  return result;
+  const labels = [...document.querySelectorAll('.b-chrono-item-header')]
+    .filter(e => e.getClientRects().length && getComputedStyle(e).visibility === 'visible')
+    .map(e => (e.innerText || '').trim().slice(0, 600));
+  if (labels.length!==result.instances) fail('unconfirmed');
+  return {...result, labels};
 } catch(error) {
   return {lastNav,error:String(error.message).match(/^[a-z_]+$/)?error.message:'schema_changed'};
 }

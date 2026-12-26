@@ -17,7 +17,7 @@ from kad_types import ROOT, KadError, now, pdf_url
 
 server = Server(
     "kad_arbitr",
-    version="1.2.0",
+    version="1.2.1",
     website_url=ROOT,
     instructions=(
         "Для всех публичных актов по номеру дела вызывайте kad_case_all один раз. "

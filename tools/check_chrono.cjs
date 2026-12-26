@@ -105,7 +105,7 @@ async function check(...groups) {
 }
 // Exercise the actual browser-side script against an in-memory page. A
 // transient error during the final arrow check must invalidate the result.
-function batch(g, alertAt = Infinity) {
+function batch(g, alertAt = Infinity, numbers = ["305-ЭС26-1","Ф05-1/2026","09АП-9/2026","А77-9/2026"]) {
   const source = name => readFileSync(join(__dirname, '..', name), 'utf8');
   const card = 'https://example.invalid/test';
   const key = 'А77-9/2026';
@@ -115,6 +115,7 @@ function batch(g, alertAt = Infinity) {
       return selector === '.js-case-header-case_num' ? { innerText:key } : null;
     },
     querySelectorAll(selector) {
+      if (selector === '.js-case-header-case_num') return numbers.map(n=>new El('span','js-case-header-case_num',n));
       if (selector.includes('[role="alert"]')) return g.clock >= alertAt ?
         [new El('div','error','Не удалось загрузить хронологию')] : [];
       return new El('main','','',{},render(g)).querySelectorAll(selector);
@@ -176,6 +177,8 @@ function batch(g, alertAt = Infinity) {
   await assert.rejects(check(instance(three,{lastNums:[2,3], arrow:true})), {code:'unconfirmed'});
   const sample = [full,full.map((_,i)=>row('Другая '+i)),full.slice(0,16)];
   assert.equal((await batch(instance(sample,{arrow:true}))).pages.length,3);
+  assert.equal((await batch(instance(sample,{arrow:true}),Infinity,['Ф05-1/2026','А77-90/2026'])).error,'mismatch');
+  assert.equal((await batch(instance(sample,{arrow:true}),Infinity,['A77-9/2026'])).labels.length,1);
   assert.equal((await batch(instance(sample,{arrow:true}), 5600)).error,'unconfirmed');
   await assert.rejects(check(instance(two,{arrow:'back'})),{code:'page_unavailable'});
   await assert.rejects(check(), { code: 'unconfirmed' });
