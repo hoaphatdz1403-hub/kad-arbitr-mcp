@@ -14,6 +14,7 @@ class El {
   matches(query) {
     return query.split(/, */).some((s) => {
       if (s.startsWith('.')) return this.className.split(' ').includes(s.slice(1));
+      if (s.startsWith('li.')) return this.tag === 'li' && this.matches(s.slice(2));
       if (s === 'a[href*=".pdf" i]') return this.tag === 'a' && /\.pdf/i.test(this.href);
       if (s.startsWith('[')) {
         const [, key, value] = s.match(/^\[([\w-]+)(?:="([^"]*)")?\]$/);
@@ -82,6 +83,29 @@ function render(g) {
   return [...nodes, new El('ul', 'js-chrono-pagination', '', {}, items)];
 }
 function fail(code, message) { throw Object.assign(new Error(message), { code }); }
+function cardDOM(g) {
+  const side = new El('div','js-case-sides_paginator','',{},[
+    new El('ul','js-chrono-pagination','',{},[1,2,3,4].map(n => new El('li',
+      'js-chrono-pagination-pager-item' + (n === 1 ? ' js-chrono-pagination-pager-item--active' : ''),
+      String(n), { click() { throw new Error('participant_pager_clicked'); } }))),
+  ]);
+  const area = new El('div','b-case-chrono-content','',{},render(g));
+  return new El('main','','',{},[side,area]);
+}
+// Exercise the single-page path without starting Electron or opening a URL.
+async function singlePage(g, page) {
+  const code = readFileSync(join(__dirname, '..', 'browser.cjs'),'utf8');
+  const reader = code.slice(code.indexOf('async function card('),code.indexOf('function norm('));
+  return runInNewContext(reader + '\ncard("https://example.invalid/",true,page)', {
+    page, fail, goCard:async()=>{}, wait:async()=>{},
+    until:async predicate=>assert.ok(await predicate()),
+    read(fn,arg) {
+      return runInNewContext('(' + fn.toString() + ')(arg)', {
+        arg, document:cardDOM(g), location:{href:'https://example.invalid/'},
+      });
+    },
+  });
+}
 async function check(...groups) {
   const tick = ms => { for (const g of groups) g.clock += ms; };
   const data = await collectChronology({
@@ -118,7 +142,7 @@ function batch(g, alertAt = Infinity, numbers = ["305-ЭС26-1","Ф05-1/2026","0
       if (selector === '.js-case-header-case_num') return numbers.map(n=>new El('span','js-case-header-case_num',n));
       if (selector.includes('[role="alert"]')) return g.clock >= alertAt ?
         [new El('div','error','Не удалось загрузить хронологию')] : [];
-      return new El('main','','',{},render(g)).querySelectorAll(selector);
+      return cardDOM(g).querySelectorAll(selector);
     },
   };
   return runInNewContext(source('chrono.cjs') + '\n(async () => {\n' + source('batch_page.js') + '\n})()', {
@@ -145,6 +169,12 @@ function batch(g, alertAt = Infinity, numbers = ["305-ЭС26-1","Ф05-1/2026","0
   assert.deepEqual(b.clicks, ['open']);
   assert.deepEqual(c.clicks, [2]);
   const two = [[row('1')], [row('2')]];
+  const card = await singlePage(instance(two,{open:true}),2);
+  assert.equal(card.page,2);
+  assert.equal(card.last_page,2);
+  const onlySidePager = await singlePage(instance([[row('1')]],{open:true}),1);
+  assert.equal(onlySidePager.last_page,null);
+  await assert.rejects(singlePage(instance(two,{open:true}),3), {code:'page_unavailable'});
   const terminal=instance(two,{arrow:true});
   assert.equal((await check(terminal)).pages.length,2);
   assert.deepEqual(terminal.clicks,['open',2,'end']);
@@ -175,6 +205,26 @@ function batch(g, alertAt = Infinity, numbers = ["305-ЭС26-1","Ф05-1/2026","0
   await assert.rejects(check(stalled), {code:'unconfirmed'});
   assert.equal(stalled.clock - stalled.checkedAt, 22000);
   await assert.rejects(check(instance(three,{lastNums:[2,3], arrow:true})), {code:'unconfirmed'});
+  const many = Array.from({length:18}, (_,p) => full.map((_,i) => row('Событие '+p+' / '+i)));
+  const suffix = {lastNums:[1,2,13,14,15,16,17,18], arrow:true};
+  await assert.rejects(check(instance(many,suffix)), {code:'unconfirmed'});
+  many.at(-1)[29] = row('Заявление о признании должника банкротом');
+  const long = instance(many,suffix);
+  const all = await batch(long);
+  assert.equal(all.pages.length,18);
+  assert.equal(all.pages.reduce((n,p)=>n+p.events,0),540);
+  assert.deepEqual([...all.pages.at(-1).numbers],suffix.lastNums);
+  assert.equal(all.pages.at(-1).entries[29], 'Заявление о признании должника банкротом');
+  assert.deepEqual({...all.pages.at(-1).end},
+    {witnessed:17, abbreviated:true, petition:true, stable:true, visited:18});
+  assert.ok(long.clock - long.checkedAt >= 21000);
+  assert.equal((await batch(instance(many,suffix),long.checkedAt+15400)).error,'unconfirmed');
+  await assert.rejects(check(instance(many,{arrow:true,lastNums:[1,2,13,15,16,17,18]})),
+    {code:'unconfirmed'});
+  const truncated = [...many.slice(0,-1), [row('A'.repeat(900))]];
+  const shortEnd = await check(instance(truncated,suffix));
+  assert.equal(shortEnd.pages.at(-1).entries[0].length,850);
+  assert.equal(shortEnd.pages.at(-1).end.stable,true);
   const sample = [full,full.map((_,i)=>row('Другая '+i)),full.slice(0,16)];
   assert.equal((await batch(instance(sample,{arrow:true}))).pages.length,3);
   assert.equal((await batch(instance(sample,{arrow:true}),Infinity,['Ф05-1/2026','А77-90/2026'])).error,'mismatch');

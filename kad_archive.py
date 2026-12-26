@@ -18,6 +18,13 @@ _PUNCT = str.maketrans(
         **{c: None for c in "\u200b\u200c\u200d\u2060\ufeff"},
     }
 )
+# A two-digit day on the next line is not the second half of a spaced year.
+# Require an actual date format; a bare line break is not evidence of a date.
+_NEXT_DATE = (
+    r"[^\S\r\n]*[\r\n]\s*(?:0[1-9]|[12]\d|3[01])"
+    r"(?:\s+(?:января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)\s+"
+    r"|\.(?:0[1-9]|1[0-2])\.)[12]\d{3}\b"
+)
 
 
 def match_case(text: str, number: str) -> bool:
@@ -36,7 +43,7 @@ def match_case(text: str, number: str) -> bool:
     years = spaced(year)
     if normalize(docket + "/" + year[-2:]) == target:
         # A shortened year must not match the first half of a spaced four-digit year.
-        years += "|" + spaced(year[-2:]) + r"(?!\s+\d\s*\d(?!\d))"
+        years += "|" + spaced(year[-2:]) + rf"(?:(?!\s+\d\s*\d(?!\d))|(?={_NEXT_DATE}))"
     pattern = r"(?<!\w)[АA]\s*" + spaced(docket[1:] + "/") + r"\s*(?:" + years + r")(?!\w)"
     return bool(re.search(pattern, text.translate(_PUNCT), re.I))
 

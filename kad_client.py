@@ -305,7 +305,7 @@ class Client:
         if tool == "kad_status":
             return dict(
                 read_only=True,
-                version="1.2.1",
+                version="1.3.0",
                 remote_read_only=True,
                 local_effect="kad_case_act сохраняет один PDF, kad_case_all создаёт новый каталог для PDF, текстов и журнала проверки.",
                 source=ROOT + "/",

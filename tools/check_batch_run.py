@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from kad_archive import match_case
+from kad_identity import annotate_identity
 from kad_pdf import extract_pdf
 from kad_types import KadError, card_url, normalize, pdf_url
 
@@ -96,6 +97,107 @@ def check_files(pdfs, texts, d, number, n):
     return short
 
 
+def check_events(root, manifest, chronology, counts, card):
+    """Compare every occurrence, including duplicates, independently of catalogue()."""
+    require(manifest.get("events_file") == "events.json", "events_file")
+    with regular(root, "events.json", 64 * 1024**2) as file:
+        raw = file.read()
+    digest = sha256(raw).hexdigest()
+    require(digest == manifest.get("events_sha256"), "events_hash")
+    pages = json.loads(raw)
+    require(isinstance(pages, list) and len(pages) == len(chronology), "events_page_count")
+
+    def position(i, j, row, uid, source, *, from_link=False):
+        fields = []
+        for name, limit in (("date", 90), ("published", 300), ("title", 900)):
+            value = source.get(name, "")
+            require(isinstance(value, str) and (from_link or len(value) <= limit), "event_metadata")
+            fields.append(value[:limit])
+        return (i, j, row, uid, *fields)
+
+    observed, expected, first_urls, witnesses = Counter(), Counter(), {}, Counter()
+    for page, ((i, j), size) in zip(pages, chronology.items()):
+        require(
+            (count(page["instance"]), count(page["page"]), count(page["events"])) == (i, j, size),
+            "events_page_mismatch",
+        )
+        entries = page.get("entries")
+        require(
+            isinstance(entries, list) and len(entries) == size
+            and all(isinstance(x, str) and x.strip() and len(x) <= 850 for x in entries),
+            "event_entries",
+        )
+        numbers = page.get("numbers")
+        last = counts[i]
+        require(
+            isinstance(numbers, list) and all(count(n) <= last for n in numbers)
+            and (j in numbers if numbers else last == 1 and size < 30),
+            "event_pager",
+        )
+        if j < last:
+            require("end" not in page, "premature_end")
+            if last in numbers and last - 1 in numbers:
+                witnesses[i] += 1
+        else:
+            end = page.get("end")
+            require(
+                isinstance(end, dict) and count(end["visited"]) == last
+                and count(end["witnessed"], 0) == witnesses[i]
+                and type(end["stable"]) is bool and type(end["petition"]) is bool,
+                "event_end",
+            )
+            abbreviated = bool(numbers and numbers != list(range(1, last + 1)))
+            require(end.get("abbreviated") is abbreviated, "event_end")
+            if abbreviated:
+                require(
+                    len(numbers) >= 5 and numbers[:2] == [1, 2] and numbers[2] > 3
+                    and numbers[2:] == list(range(numbers[2], last + 1)) and witnesses[i] >= 2,
+                    "event_pager",
+                )
+            petition = re.search(
+                r"заявлени[ея]\s+о\s+признании\s+должника\s+(?:несостоятельным|банкротом)",
+                entries[-1], re.I,
+            )
+            require(end["petition"] is bool(petition), "event_petition")
+            if end["stable"] and size >= 30:
+                require(size == 30 and petition and witnesses[i] >= 2, "event_full_end")
+        require(isinstance(page["links"], list), "event_links")
+        for link in page["links"]:
+            row = count(link["row"])
+            require(row <= size, "event_row")
+            url = pdf_url(link["url"], card)
+            uid = urlsplit(url).path.split("/")[4].lower()
+            first_urls.setdefault(uid, url)
+            observed[position(i, j, row, uid, link, from_link=True)] += 1
+    for doc in manifest["documents"]:
+        uid = doc["document_id"]
+        for ref in doc["positions"]:
+            if ref.get("header") is not True:
+                expected[position(ref["instance"], ref["page"], ref["row"], uid, ref)] += 1
+        if uid in first_urls:
+            require(first_urls[uid] == doc["url"], "event_document_url")
+    require(observed == expected, "event_positions")
+    return dict(events_sha256=digest, event_links=observed.total())
+
+
+def check_identity(folder, manifest):
+    copies = [dict(d) for d in manifest["documents"]]
+    result = annotate_identity(folder, copies)
+    # JSON distinguishes true from 1, including in nested lists and counters.
+    require(
+        json.dumps(manifest.get("identity"), sort_keys=True) == json.dumps(result, sort_keys=True),
+        "identity_summary",
+    )
+    for d, expected in zip(manifest["documents"], copies):
+        require(
+            d.get("identity") == expected["identity"]
+            and d.get("review_required") is expected["review_required"]
+            and d.get("exclude_from_findings") is expected["exclude_from_findings"],
+            "document_identity",
+        )
+    return result
+
+
 def check(folder, progress):
     with directory(folder) as root:
         with regular(root, "manifest.json", 64 * 1024**2) as file:
@@ -137,6 +239,14 @@ def check(folder, progress):
             chronology[i, j] = count(p["events"])
         require(len(counts) == count(manifest["instances"]), "instance_count")
         require(sum(chronology.values()) == count(manifest["event_count"]), "event_count")
+        # Check the timeline before spending time parsing every page of the PDFs.
+        extra = {}
+        version = manifest.get("connector_version", "0.0.0")
+        require(isinstance(version, str) and re.fullmatch(r"\d+\.\d+\.\d+", version), "invalid_version")
+        modern = tuple(map(int, version.split("."))) >= (1, 3, 0)
+        if (modern or {"events_file", "events_sha256"}.intersection(manifest)
+                or "events.json" in os.listdir(root)):
+            extra.update(check_events(root, manifest, chronology, counts, card))
         page_docs, page_links, ids, short_forms = defaultdict(set), Counter(), set(), []
         references = 0
         with directory("PDF", root) as pdfs, directory("Тексты", root) as texts:
@@ -177,6 +287,8 @@ def check(folder, progress):
             require(count(p["links"], 0) == page_links[key], "page_link_count")
         require(references == count(manifest["references"]), "reference_count")
         require(short_forms == manifest["short_forms"], "short_forms")
+        if modern or "identity" in manifest or any("identity" in d for d in docs):
+            extra["identity"] = check_identity(folder, manifest)
         pages, chars = sum(d["pages"] for d in docs), sum(d["chars"] for d in docs)
         require(count(manifest["pdf_pages"]) == pages, "total_pages")
         require(count(manifest["text_chars"]) == chars, "total_chars")
@@ -186,6 +298,8 @@ def check(folder, progress):
             warnings.append("duplicate_pdf_content")
         if short_forms:
             warnings.append("short_form_review")
+        if extra.get("identity", {}).get("review_indices"):
+            warnings.append("identity_review")
         return dict(
             ok=True,
             instances=len(counts),
@@ -200,6 +314,7 @@ def check(folder, progress):
             pdf_bytes=sum(d["size_bytes"] for d in docs),
             short_forms=short_forms,
             warnings=warnings,
+            **extra,
         )
 
 

@@ -218,7 +218,7 @@ async function card(url, expand, page) {
   if (expand && page > 1) {
     const prior = await read((n) => {
       const pager = [...document.querySelectorAll('.js-chrono-pagination')].find(
-        (x) => x.getClientRects().length,
+        (x) => x.getClientRects().length && !x.closest('.js-case-sides_paginator'),
       );
       const btn =
         pager &&
@@ -238,9 +238,11 @@ async function card(url, expand, page) {
       async () =>
         await read(
           ([n, old]) => {
-            const current = [
-              ...document.querySelectorAll('.js-chrono-pagination-pager-item--active'),
-            ].find((x) => x.getClientRects().length);
+            const pager = [...document.querySelectorAll('.js-chrono-pagination')].find(
+              (x) => x.getClientRects().length && !x.closest('.js-case-sides_paginator'),
+            );
+            const current = pager && [...pager.querySelectorAll('.js-chrono-pagination-pager-item--active')]
+              .find((x) => x.getClientRects().length);
             const first = [...document.querySelectorAll('.js-chrono-item')].find(
               (x) => x.getClientRects().length,
             );
@@ -272,10 +274,12 @@ async function card(url, expand, page) {
       published: text(e, '.b-case-publish_info').slice(0, 300),
       documents: links(e),
     });
-    const nums = take('.js-chrono-pagination li')
+    // The participants list reuses chronology pager classes.
+    const pager = take('.js-chrono-pagination').find((x) => !x.closest('.js-case-sides_paginator'));
+    const nums = (pager ? take('li', pager) : [])
       .map((x) => Number(x.innerText.trim()))
       .filter((n) => n > 0);
-    const page = Number(text(document, '.js-chrono-pagination-pager-item--active')) || 1;
+    const page = (pager && Number(text(pager, '.js-chrono-pagination-pager-item--active'))) || 1;
     return {
       ok: true,
       page,

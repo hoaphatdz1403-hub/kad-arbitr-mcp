@@ -29,8 +29,8 @@ function observe(fn, arg) {
   check();
   const snapshot=fn(arg);
   if (arg.action==='scan' && !snapshot.pending) {
-    const {page,more,max,next,events}=snapshot;
-    lastNav={instance:arg.instance,page,more,max,next,events};
+    const {page,more,max,next,events,numbers}=snapshot;
+    lastNav={instance:arg.instance,page,more,max,next,events,numbers};
   }
   return snapshot;
 }

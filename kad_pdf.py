@@ -10,7 +10,7 @@ import sys
 
 __all__ = ["extract_pdf"]
 _MAX_BYTES = 25 * 1024**2
-_TIMEOUT = 12
+_TIMEOUT = 45
 _PROFILE = """
 (version 1)
 (allow default)
@@ -54,22 +54,27 @@ def extract_pdf(data: bytes, first_page: int = 1, max_pages: int = 3, max_chars:
             _PROFILE,
             *cmd,
         ]
-    try:
-        proc = subprocess.run(
-            cmd,
-            input=data,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=_TIMEOUT,
-            cwd="/",
-            env={"LC_ALL": "en_US.UTF-8"},
-            check=True,
-        )
-        result = json.loads(proc.stdout)
-    except subprocess.TimeoutExpired:
-        raise ValueError("Превышено время чтения PDF. Попробуйте одну страницу.") from None
-    except (OSError, subprocess.CalledProcessError, ValueError):
-        raise ValueError("Не удалось запустить или завершить изолированное чтение PDF.") from None
+    # Cold sandbox starts can exceed the usual wall time. Keep the child's
+    # CPU and memory limits; retry once using the same bytes, never the URL.
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=data,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=_TIMEOUT,
+                cwd="/",
+                env={"LC_ALL": "en_US.UTF-8"},
+                check=True,
+            )
+            result = json.loads(proc.stdout)
+            break
+        except subprocess.TimeoutExpired:
+            if attempt:
+                raise ValueError("Превышено время чтения PDF. Попробуйте одну страницу.") from None
+        except (OSError, subprocess.CalledProcessError, ValueError):
+            raise ValueError("Не удалось запустить или завершить изолированное чтение PDF.") from None
     if "error" in result:
         raise ValueError(result["error"])
     result.update(size_bytes=len(data), sha256=hashlib.sha256(data).hexdigest())

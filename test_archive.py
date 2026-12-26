@@ -100,6 +100,12 @@ class ArchiveTest(unittest.TestCase):
 
 
 class MatchCaseTest(unittest.TestCase):
+    def test_short_year_before_date_on_next_line(self):
+        for date in ("18 апреля 2025 года", "08 марта 2025 г.", "01.10.2025"):
+            self.assertTrue(match_case("Дело № А40-76543/24 \r\n " + date, "А40-76543/2024"))
+        for suffix in (" 24", "\n24", "\n2 4", "\n24 г.", "\n24 руб.", "\n24.99.2024"):
+            self.assertFalse(match_case("А40-76543/20" + suffix, "А40-76543/2020"))
+
     def test_typography(self):
         for s in [
             "Дело №А40-76543/2024",

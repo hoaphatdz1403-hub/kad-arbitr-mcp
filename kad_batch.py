@@ -19,6 +19,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from kad_archive import _directory
 from kad_batch_pdf import process_pdf
+from kad_identity import annotate_identity
 from kad_types import KadError, normalize, card_id, card_url, pdf_url, now
 
 BASE = Path.home() / ".local/share/kad-arbitr-mcp"
@@ -161,8 +162,19 @@ def consume(out, d, f):
         persist(out, d)
         first = read_message(f)
     d.update(catalogue(first, d["case_number"]), status="reading", provider=first["provider"])
+    if first["provider"] == "webkit":
+        # Save the live page boundaries and visible captions for offline audit.
+        # The resume path below only uses the validated in-memory catalogue.
+        evidence = json.dumps(first["pages"], ensure_ascii=False, indent=2).encode()
+        with (out / "events.json").open("xb") as fp:
+            fp.write(evidence)
+        d.update(events_file="events.json", events_sha256=hashlib.sha256(evidence).hexdigest())
     persist(out, d)
-    for doc in d["documents"]:
+    receive(out, d, f, d["documents"])
+
+
+def receive(out, d, f, docs):
+    for doc in docs:
         msg = read_message(f)
         if msg.get("type") == "unavailable":
             need(
@@ -173,14 +185,44 @@ def consume(out, d, f):
             doc.update(status="rejected", code=msg["code"])
         else:
             record(out, d["case_number"], doc, msg)
+        doc["browser_session"] = d.get("browser_sessions", 1)
         persist(out, d)
     end = read_message(f)
-    need(end["type"] == "end" and end["count"] == len(d["documents"]), "incomplete")
+    need(end["type"] == "end" and end["count"] == len(docs), "incomplete")
 
 
-def run_browser(out, d):
+def resume_request(d, docs):
+    """Only the pending subset of this live worker's freshly verified index."""
+    card = card_url(d["card_url"])
+    selected = []
+    for doc in docs:
+        idx = doc["index"]
+        need(type(idx) is int and 0 < idx <= len(d["documents"]))
+        need(d["documents"][idx - 1] is doc and doc["status"] == "pending", "page_gap")
+        url = pdf_url(doc["url"], card)
+        need(uid(url) == doc["document_id"], "origin_mismatch")
+        need(not selected or selected[-1]["index"] < idx, "page_gap")
+        selected.append(dict(index=idx, url=url))
+    need(selected)
+    return json.dumps(dict(card=card, documents=selected)).encode()
+
+
+def consume_resume(out, d, f, docs):
+    for phase in ("search", "card"):
+        msg = read_message(f)
+        need(msg.get("type") == "progress" and msg.get("phase") == phase, "unconfirmed")
+    d["status"] = "reading"
+    persist(out, d)
+    receive(out, d, f, docs)
+
+
+def browser_session(out, d, remaining, seconds):
     with tempfile.TemporaryDirectory(prefix="kad-fresh-") as tmp:
         command = [str(HERE / "kad-webkit"), d["case_number"]]
+        payload = None
+        if remaining is not None:
+            payload = resume_request(d, remaining)
+            command.append("--resume")
         env = {
             "HOME": str(Path.home()),
             "PATH": "/usr/bin:/bin:/usr/local/bin",
@@ -191,7 +233,7 @@ def run_browser(out, d):
             command,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.PIPE if payload else subprocess.DEVNULL,
             start_new_session=True,
             env=env,
             cwd=tmp,
@@ -201,9 +243,19 @@ def run_browser(out, d):
             raise KadError("timeout", "Браузер не подтвердил завершение операции.")
 
         signal.signal(signal.SIGALRM, timeout)
-        signal.alarm(7200)
+        signal.alarm(seconds)
         try:
-            consume(out, d, proc.stdout)
+            if payload is None:
+                consume(out, d, proc.stdout)
+            else:
+                try:
+                    with proc.stdin:
+                        proc.stdin.write(payload)
+                except BrokenPipeError:
+                    # Prefer the explicit WebKit error (including access gates).
+                    read_message(proc.stdout)
+                    raise KadError("browser_error", "Не удалось передать список документов.") from None
+                consume_resume(out, d, proc.stdout, remaining)
             need(proc.wait(timeout=15) == 0, "browser_error")
         finally:
             signal.alarm(0)
@@ -221,6 +273,66 @@ def run_browser(out, d):
                         pass
                     proc.wait()
             proc.stdout.close()
+
+
+# Explicit allowlist. Access checks, rate limits, bad origins, protocol
+# violations and invalid evidence never trigger another browser session.
+TRANSIENT = {"network_error", "browser_error", "navigation_unconfirmed", "unexpected_html"}
+MAX_SESSIONS = 16
+BACKOFF = (5, 15, 35)
+
+
+def run_browser(out, d):
+    """Reconnect a failed browser, never load or merge an earlier run."""
+    deadline = time.monotonic() + 7200
+    stalled = 0
+    d.update(browser_sessions=0, recoveries=[])
+    while True:
+        docs = d["documents"]
+        remaining = [x for x in docs if x["status"] == "pending"] if docs else None
+        need(remaining is None or remaining, "incomplete")
+        before = d["downloaded"]
+        d["browser_sessions"] += 1
+        seconds = int(deadline - time.monotonic())
+        need(seconds > 0, "timeout")
+        try:
+            browser_session(out, d, remaining, seconds)
+        except KadError as exc:
+            transient = exc.code in TRANSIENT
+            if exc.code == "unconfirmed" and not d["documents"]:
+                transient = getattr(exc, "phase", "") in ("chronology", "expand", "card", "search")
+            if not transient or (d["documents"] and not any(
+                doc["status"] == "pending" for doc in d["documents"]
+            )):
+                raise
+            reason = exc.code
+            if exc.code == "unexpected_html" and getattr(exc, "phase", "") != "download":
+                raise
+        else:
+            # An unavailable response can be retried only for transient
+            # transport failure. Preserve all confirmed pairs untouched.
+            retry = [doc for doc in d["documents"] if doc.get("code") == "network_error"
+                     and doc["status"] == "rejected" and doc.get("retries", 0) < 2]
+            if not retry or d["browser_sessions"] >= MAX_SESSIONS:
+                return
+            for doc in retry:
+                doc.update(status="pending", retries=doc.get("retries", 0) + 1)
+                doc.pop("code")
+            reason = "network_error"
+        if before != d["downloaded"]:
+            stalled = 0
+        if stalled >= len(BACKOFF) or d["browser_sessions"] >= MAX_SESSIONS:
+            raise KadError(reason, "Исчерпаны попытки автоматического продолжения загрузки.")
+        delay = BACKOFF[stalled]
+        need(time.monotonic() + delay < deadline, "timeout")
+        pending = [doc["index"] for doc in d["documents"] if doc["status"] == "pending"]
+        d["recoveries"].append(dict(at=now(), reason=reason, after_session=d["browser_sessions"],
+                                    next_index=pending[0] if pending else None,
+                                    remaining=len(pending), delay_seconds=delay))
+        d["status"] = "recovering"
+        persist(out, d)
+        time.sleep(delay)
+        stalled += 1
 
 
 def enforce_fresh(out, audit):
@@ -259,6 +371,7 @@ def worker(out, number, audit=None):
         status="searching",
         complete=False,
         documents=[],
+        connector_version='1.3.0',
         documents_found=0,
         audit=audit if audit is not None else {"blocked_archive_access": 0},
         input_policy="fresh_browser_only",
@@ -268,6 +381,9 @@ def worker(out, number, audit=None):
     persist(out, d)
     try:
         run_browser(out, d)
+        d["status"] = "checking"
+        persist(out, d)
+        d["identity"] = annotate_identity(out, d["documents"])
         need(not audit or not audit["blocked_archive_access"], "archive_conflict")
         d["complete"] = bool(
             d["documents_found"] and d["read"] == d["documents_found"] and d["downloaded"] == d["read"]
@@ -311,6 +427,8 @@ def status(key, doc_index=None, offset=0, limit=20):
     if doc_index is not None:
         need(type(doc_index) is int and 1 <= doc_index <= len(docs), "invalid_arguments")
         item = docs[doc_index - 1]
+        if "identity" not in data:
+            item.update(identity="unknown", review_required=True, exclude_from_findings=True)
         need(
             item.get("txt") == f"Тексты/{doc_index:04d}.txt" and not (folder / "Тексты").is_symlink(),
             "document_unavailable",

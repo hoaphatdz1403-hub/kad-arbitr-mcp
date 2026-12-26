@@ -12,7 +12,12 @@ function chronologyDOM({ instance = 0, action = 'scan', from = 0, count = 0 }) {
   // its own header in document order, even when their containers are siblings.
   const header = '.b-chrono-item-header';
   const groups = [];
-  for (const el of take(document, header + ', .js-chrono-item, .js-chrono-pagination')) {
+  // Participants have their own pager with exactly the same pagination
+  // classes, sometimes *before* the first court. Never click it.
+  const roots = take(document, '.b-case-chrono-content');
+  const scope = roots.length === 1 ? roots[0] : document;
+  for (const el of take(scope, header + ', .js-chrono-item, .js-chrono-pagination')) {
+    if (el.closest('.js-case-sides_paginator')) continue;
     if (el.matches(header)) {
       groups.push({ head: el, rows: [], pagers: [] });
     } else if (!el.closest(header)) {
@@ -101,6 +106,7 @@ function chronologyDOM({ instance = 0, action = 'scan', from = 0, count = 0 }) {
   return {
     instance, page: active, max, more, numbers, next: !!next, verifyEnd: !!nav[0]?.terminalArrow,
     events: rows.length, links: result,
+    entries: signature.map(([value]) => value.slice(0, 850).replace(/[\uD800-\uDBFF]$/, '')),
     signature: JSON.stringify(signature),
   };
 }
@@ -124,7 +130,7 @@ async function collectChronology({ read, until, fail, wait }) {
     const opened = await scan('open');
     if (opened.bad) changed();
     const seen = new Set();
-    let highest = 1;
+    let highest = 1, witnessed = 0;
     for (let page = 1; ; page++) {
       if (page > 1000)
         fail('page_unavailable', 'Превышен предел обхода страниц КАД. Выгрузка не завершена.');
@@ -150,21 +156,37 @@ async function collectChronology({ read, until, fail, wait }) {
         snapshot = s;
         return true;
       }, 22, 'КАД не подтвердил загрузку страницы ' + page + ' инстанции ' + instance + '.');
-      const { events, links, signature, max, more, next } = snapshot;
+      const { events, links, signature, max, more, next, numbers, entries } = snapshot;
       seen.add(signature);
-      highest = Math.max(highest, max);
-      pages.push({ instance, page, events, links });
+      if (max > highest) {
+        highest = max;
+        witnessed = 0;
+      }
+      // Count distinct confirmed earlier pages showing the same final pair.
+      if (page < max && max === highest && numbers.includes(max - 1)) witnessed++;
+      const record = { instance, page, events, links, entries, numbers };
+      pages.push(record);
       if (!next) {
         if (page !== highest || more)
           fail('page_unavailable', 'Нет перехода к следующей странице хронологии КАД.');
+        const contiguous = numbers.length === page && numbers.every((n, i) => n === i + 1);
+        // Long lists display 1, 2, …, N-k, …, N. An internal gap in the
+        // display is only acceptable after we actually visited every page.
+        const abbreviated = numbers.length >= 5 && numbers[0] === 1 && numbers[1] === 2 &&
+          numbers[2] > 3 && numbers.at(-1) === page &&
+          numbers.slice(2).every((n, i) => n === page - numbers.length + i + 3) &&
+          witnessed >= 2 && seen.size === page;
+        const petition = /заявлени[ея]\s+о\s+признании\s+должника\s+(?:несостоятельным|банкротом)/i
+          .test(entries.at(-1));
+        let stable = false;
         if (snapshot.verifyEnd) {
           if (!(await scan('verifyEnd', page)).checked) changed();
-          // Only a short last block with all numbered pages present can be
-          // confirmed by an inert right arrow. Any sign of loading requires a
-          // real page transition, with the regular 22 second timeout.
-          const contiguous = snapshot.numbers.length === page &&
-            snapshot.numbers.every((n, i) => n === i + 1);
-          let arrived = false, stable = false, busy = false;
+          // For a full last block require both the repeatedly witnessed
+          // bound and the original bankruptcy petition. Never accept a busy
+          // or changing page as an inert arrow.
+          const fullEnd = events === fullBatch && petition && witnessed >= 2;
+          const settle = events < fullBatch ? 10000 : fullEnd ? 21000 : Infinity;
+          let arrived = false, busy = false;
           const started = Date.now();
           for (let tick = 1; tick <= 55; tick++) {
             await wait(400);
@@ -178,7 +200,7 @@ async function collectChronology({ read, until, fail, wait }) {
               fail('page_unavailable', 'Стрелка открыла другую страницу хронологии.');
             } else if (JSON.stringify(after) !== previous) busy = true;
             const elapsed = Date.now() - started;
-            if (!busy && contiguous && events < fullBatch && (tick >= 25 || elapsed >= 10000)) {
+            if (!busy && (contiguous || abbreviated) && Math.max(tick * 400, elapsed) >= settle) {
               stable = true;
               break;
             }
@@ -187,6 +209,8 @@ async function collectChronology({ read, until, fail, wait }) {
           if (arrived) continue;
           if (!stable) fail('unconfirmed', 'Не подтверждена последняя страница КАД.');
         }
+        if (numbers.length && !contiguous && !abbreviated) changed();
+        record.end = { witnessed, abbreviated, petition, stable, visited: seen.size };
         break;
       }
       await wait(400);

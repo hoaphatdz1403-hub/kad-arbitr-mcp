@@ -15,6 +15,32 @@ func report(_ state: [String: Any]) {
   }
 }
 enum BrowserError: Error { case code(String) }
+
+// A continuation is provided only by the running Python worker. The WebKit
+// process has no archive path, run ID or access to any old download.
+struct ResumePlan: Decodable {
+  struct Document: Decodable {
+    let index: Int
+    let url: String
+  }
+  let card: String
+  let documents: [Document]
+
+  static func read() throws -> ResumePlan {
+    let limit = 36 * 1024 * 1024
+    var data = Data()
+    while let part = try FileHandle.standardInput.read(upToCount: 65536), !part.isEmpty {
+      guard part.count <= limit - data.count else { throw BrowserError.code("invalid_resume") }
+      data.append(part)
+    }
+    guard let plan = try? JSONDecoder().decode(Self.self, from: data),
+      !plan.documents.isEmpty, let url = URL(string: plan.card),
+      plan.card == home + String(url.path.dropFirst()), matches(url.path, cardPath)
+    else { throw BrowserError.code("invalid_resume") }
+    return plan
+  }
+}
+
 @MainActor
 final class CaseBrowser: NSObject, WKNavigationDelegate, WKDownloadDelegate {
   private var web: WKWebView!
@@ -31,6 +57,10 @@ final class CaseBrowser: NSObject, WKNavigationDelegate, WKDownloadDelegate {
     _ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
   ) {
+    if terminalHTML {
+      decisionHandler(.cancel)
+      return
+    }
     guard action.targetFrame?.isMainFrame == true, let target = action.request.url,
       selected == nil ? target == currentURL : isSelected(target),
       !action.shouldPerformDownload
@@ -73,12 +103,13 @@ final class CaseBrowser: NSObject, WKNavigationDelegate, WKDownloadDelegate {
       case 200:
         if http.mimeType == "text/html" {
           htmlCount += 1
-          if htmlCount <= 2 && !sentDocumentForm {
-            intermediate = http.url
-            decisionHandler(.allow)
-            return
-          }
-          failure = "unexpected_html"
+          // Inspect an unexpected final page for an access challenge before
+          // failing. Do not permit navigation or another form submission.
+          terminalHTML = htmlCount > 2 || sentDocumentForm
+          intermediate = terminalHTML ? nil : http.url
+          didLoad = false
+          decisionHandler(.allow)
+          return
         } else if http.expectedContentLength > maxSize {
           failure = "document_too_large"
         } else if ["application/pdf", "application/octet-stream"].contains(http.mimeType ?? "") {
@@ -112,16 +143,27 @@ final class CaseBrowser: NSObject, WKNavigationDelegate, WKDownloadDelegate {
     decisionHandler(.allow)
   }
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { didLoad = true }
+  private func navigationFailed(_ error: Error, kind: String) {
+    // A policy cancellation following a challenge must retain the HTTP error.
+    guard failure == nil, actual == nil else { return }
+    let cause = error as NSError
+    if selected != nil, htmlCount == 0, cause.domain == NSURLErrorDomain,
+      [NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost, NSURLErrorCannotConnectToHost]
+        .contains(cause.code)
+    {
+      failure = "network_error"
+    } else {
+      failure = "\(kind)_\(cause.code)"
+    }
+  }
   func webView(
     _ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
     withError error: Error
   ) {
-    if selected != nil && actual != nil { return }
-    failure = failure ?? "connection_\((error as NSError).code)"
+    navigationFailed(error, kind: "connection")
   }
   func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-    if selected != nil && actual != nil { return }
-    failure = failure ?? "navigation_\((error as NSError).code)"
+    navigationFailed(error, kind: "navigation")
   }
   func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
     failure = "renderer_terminated"
@@ -227,10 +269,10 @@ final class CaseBrowser: NSObject, WKNavigationDelegate, WKDownloadDelegate {
           e.name.startsWith('https://kad.arbitr.ru/'))
       if (resources.some(e=>e.responseStatus===429)) return {error:'limited'}
       if (resources.some(e=>e.responseStatus===403 || e.responseStatus===401)) return {error:'verification_required'}
-      if (/капч[ауи]|подтвердите,? что вы|введите (код|символы) с (картинки|изображения)|я не робот|captcha|проверку безопасности/i.test(body) ||
+      if (/капч[ауи]|подтвердите,? что вы|проверка на робота|введите (код|символы) с (картинки|изображения)|я не робот|captcha|проверку безопасности/i.test(body) ||
           els('iframe[src*="captcha" i], input[placeholder*="код с картинки" i]').length)
         return {error:"verification_required"}
-      if (/слишком много запросов|превышен.*лимит|доступ ограничен/i.test(body)) return {error:"limited"}
+      if (/слишком много запросов|превышен.*лимит|превышено (число|количество) запросов|слишком часто|доступ ограничен/i.test(body)) return {error:"limited"}
       if (/технические работы|сервис временно недоступен/i.test(body)) return {error:"site_unavailable"}
       const field = els('input[placeholder*="А50-5568"],#sug-cases input')[0]
       const find = els("button").find(e => txt(e)==="Найти")
@@ -254,7 +296,7 @@ final class CaseBrowser: NSObject, WKNavigationDelegate, WKDownloadDelegate {
     }
     throw BrowserError.code("unconfirmed")
   }
-  func run(_ number: String) async throws {
+  func run(_ number: String, resume: ResumePlan? = nil) async throws {
     guard matches(number, #"^[АA][0-9]{1,3}[А-ЯA-Z]?-[0-9]{1,8}/[12][0-9]{3}$"#) else {
       throw BrowserError.code("invalid_number")
     }
@@ -325,6 +367,11 @@ final class CaseBrowser: NSObject, WKNavigationDelegate, WKDownloadDelegate {
     else {
       throw BrowserError.code("invalid_card")
     }
+    if let resume, URL(string: resume.card)?.lastPathComponent.lowercased()
+      != target.lastPathComponent.lowercased()
+    {
+      throw BrowserError.code("origin_mismatch")
+    }
     currentURL = target
     report(["type": "progress", "phase": "card"])
     phase = "card"
@@ -337,7 +384,11 @@ final class CaseBrowser: NSObject, WKNavigationDelegate, WKDownloadDelegate {
       """#)
     phase = "expand"
     try await wait(2500)
-    try await collect(target)
+    if let resume {
+      try await downloadAll(resume.documents, card: target)
+    } else {
+      try await collect(target)
+    }
   }
   // Download only responses for this document in the same nonpersistent data store.
   private let maxSize = 25 * 1024 * 1024
@@ -348,6 +399,7 @@ final class CaseBrowser: NSObject, WKNavigationDelegate, WKDownloadDelegate {
   private var received = false
   private var expectedSize: Int64 = -1
   private var htmlCount = 0
+  private var terminalHTML = false
   private var intermediate: URL?
   private var sentDocumentForm = false
 
@@ -424,6 +476,7 @@ final class CaseBrowser: NSObject, WKNavigationDelegate, WKDownloadDelegate {
     received = false
     failure = nil
     htmlCount = 0
+    terminalHTML = false
     didLoad = false
     sentDocumentForm = false
     intermediate = nil
@@ -444,7 +497,7 @@ final class CaseBrowser: NSObject, WKNavigationDelegate, WKDownloadDelegate {
         && tick % 5 == 0
       {
         _ = try await query("return {ok:true}")
-        if tick >= 90 && actual == nil {
+        if (terminalHTML || tick >= 160) && actual == nil {
           throw BrowserError.code("unexpected_html")
         }
       }
@@ -454,6 +507,7 @@ final class CaseBrowser: NSObject, WKNavigationDelegate, WKDownloadDelegate {
         throw BrowserError.code("document_too_large")
       }
     }
+    if htmlCount > 0 && actual == nil { throw BrowserError.code("unexpected_html") }
     guard received, let actual, isSelected(actual) else { throw BrowserError.code("network_error") }
     let attrs = try FileManager.default.attributesOfItem(atPath: out.path)
     guard attrs[.type] as? FileAttributeType == .typeRegular, let size = attrs[.size] as? NSNumber,
@@ -496,31 +550,63 @@ final class CaseBrowser: NSObject, WKNavigationDelegate, WKDownloadDelegate {
     }
     all.append(contentsOf: headers)
     var seen = Set<String>()
-    var urls = [URL]()
+    var documents = [ResumePlan.Document]()
     for link in all {
       guard let raw = link["url"] as? String, let url = URL(string: raw), let id = identity(url),
         id.hasPrefix(card.lastPathComponent.lowercased() + "/")
       else { throw BrowserError.code("invalid_document") }
-      if seen.insert(id).inserted { urls.append(url) }
+      if seen.insert(id).inserted {
+        documents.append(.init(index: documents.count + 1, url: raw))
+      }
     }
     reportData["type"] = "index"
     reportData["card"] = card.absoluteString
     reportData["number"] = key
     reportData["provider"] = "webkit"
     report(reportData)
-    guard !urls.isEmpty else { throw BrowserError.code("no_confirmed_documents") }
+    try await downloadAll(documents, card: card)
+  }
+
+  func validate(_ documents: [ResumePlan.Document], card: URL) throws -> [(Int, URL)] {
+    guard !documents.isEmpty else { throw BrowserError.code("no_confirmed_documents") }
+    var ids = Set<String>()
+    var indices = Set<Int>()
+    return try documents.map { item in
+      guard (1...99999999).contains(item.index), indices.insert(item.index).inserted,
+        let url = URL(string: item.url), let id = identity(url),
+        id.hasPrefix(card.lastPathComponent.lowercased() + "/"), ids.insert(id).inserted
+      else { throw BrowserError.code("invalid_document") }
+      return (item.index, url)
+    }
+  }
+
+  func downloadAll(_ documents: [ResumePlan.Document], card: URL) async throws {
     phase = "download"
-    for (i, url) in urls.enumerated() {
-      if i > 0 { try await wait(1100) }
-      do { try await save(url, index: i + 1) } catch BrowserError.code(let code)
-        where ["invalid_pdf", "document_unavailable", "document_too_large", "network_error"]
-        .contains(code)
-      {
-        report(["type": "unavailable", "code": code, "index": i + 1])
-        failure = nil
+    // Validate the entire list before requesting any document. Sparse indices
+    // refer to the original catalogue, never to the position in the retry list.
+    let tasks = try validate(documents, card: card)
+    for (position, task) in tasks.enumerated() {
+      let (index, url) = task
+      if position > 0 { try await wait(1100) }
+      for attempt in 0...1 {
+        do {
+          try await save(url, index: index)
+          break
+        } catch BrowserError.code(let code)
+          where ["invalid_pdf", "document_unavailable", "document_too_large", "network_error"]
+          .contains(code)
+        {
+          failure = nil
+          if code == "network_error" && attempt == 0 {
+            try await wait(3000)
+            continue
+          }
+          report(["type": "unavailable", "code": code, "index": index])
+          break
+        }
       }
     }
-    report(["type": "end", "count": urls.count])
+    report(["type": "end", "count": tasks.count])
   }
   func failed(_ error: Error) {
     var code = "native_\((error as NSError).code)"
@@ -542,7 +628,14 @@ final class CaseBrowser: NSObject, WKNavigationDelegate, WKDownloadDelegate {
     app.setActivationPolicy(.prohibited)
     let browser = CaseBrowser()
     Task { @MainActor in
-      do { try await browser.run(CommandLine.arguments.dropFirst().first ?? "") } catch {
+      do {
+        let args = CommandLine.arguments
+        guard args.count == 2 || (args.count == 3 && args[2] == "--resume") else {
+          throw BrowserError.code("invalid_arguments")
+        }
+        let plan = args.count == 3 ? try ResumePlan.read() : nil
+        try await browser.run(args[1], resume: plan)
+      } catch {
         browser.failed(error)
         browser.stop()
         exit(1)

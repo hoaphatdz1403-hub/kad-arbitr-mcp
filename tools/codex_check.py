@@ -44,7 +44,41 @@ def start_options():
     return cmd
 
 
-async def check(tool, args, read_all=False):
+async def follow_batch(result, request_status, expected_run=None):
+    """No replay of the start RPC, even when a browser or the client disconnects."""
+    number = None
+    while not result.get("isError"):
+        state = result.get("structuredContent") or {}
+        key = state.get("run_id")
+        if not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{32}", key):
+            raise RuntimeError("Сервер не вернул идентификатор запуска.")
+        if expected_run is None:
+            expected_run = key
+        if number is None:
+            number = state.get("case_number")
+        if (
+            key != expected_run or not number or number != state.get("case_number")
+            or state.get("empty_at_start") is not True or state.get("archive_access_attempts") != 0
+        ):
+            raise RuntimeError("Не подтверждены номер дела или происхождение выгрузки.")
+        phase = state.get("status")
+        if phase not in {
+            "searching", "search", "card", "chronology", "reading", "recovering", "checking",
+            "completed", "partial", "failed", "interrupted",
+        }:
+            raise RuntimeError("Неизвестное состояние выгрузки.")
+        print(f"{key} {phase} {int(state.get('read', 0))}/{int(state.get('documents_found', 0))}",
+              flush=True, file=sys.stderr)
+        if phase in {"completed", "partial", "failed", "interrupted"}:
+            if (phase == "completed") != (state.get("complete") is True):
+                raise RuntimeError("Состояние выгрузки противоречит признаку полноты.")
+            break
+        await asyncio.sleep(15)
+        result = await request_status(key)
+    return result
+
+
+async def check(tool, args, read_all=False, follow=False):
     proc = await asyncio.create_subprocess_exec(
         *start_options(),
         stdin=asyncio.subprocess.PIPE,
@@ -135,6 +169,13 @@ async def check(tool, args, read_all=False):
                 tool=tool,
                 arguments=args,
             )
+            if follow:
+                async def request_status(key):
+                    return await rpc(
+                        "mcpServer/tool/call", threadId=request["threadId"], server=SERVER,
+                        tool="kad_batch_status", arguments={"run_id": key, "limit": 1},
+                    )
+                result = await follow_batch(result, request_status, args.get("run_id"))
             content = result.get("content", [])
             structured = result.get("structuredContent")
             if structured is None and content and content[0].get("type") == "text":
@@ -171,6 +212,10 @@ async def check(tool, args, read_all=False):
                     "pdf_pages",
                     "documents_found",
                     "event_count",
+                    "instances",
+                    "references",
+                    "browser_sessions",
+                    "empty_at_start",
                     "archive_access_attempts",
                     "text_chars",
                     "next_page",
@@ -182,6 +227,16 @@ async def check(tool, args, read_all=False):
                 if tool in ("kad_case_all", "kad_batch_status"):
                     if re.fullmatch("[0-9a-f]{32}", str(structured.get("run_id"))):
                         call.update(run_id=structured["run_id"], status=structured.get("status"))
+                    for key in ("chronology", "recoveries", "short_forms"):
+                        if isinstance(structured.get(key), list):
+                            call[key] = len(structured[key])
+                    if isinstance(structured.get("identity"), dict):
+                        identity = structured["identity"]
+                        call["identity_counts"] = {
+                            k: v for k, v in identity["counts"].items()
+                            if k in {"match", "mixed", "mismatch", "unknown"} and type(v) is int
+                        }
+                        call["review_indices"] = [n for n in identity["review_indices"] if type(n) is int]
                     if tool == "kad_batch_status" and "document_index" in args:
                         call["received_chars"] = len(structured.get("text", ""))
                         call["next_offset"] = structured.get("next_offset")
@@ -203,7 +258,7 @@ async def check(tool, args, read_all=False):
                     call["synthetic_text_matches"] = (
                         bool(structured.get("pages")) and structured["pages"][0].get("text") == "Акт"
                     )
-                for k in ("mode", "provider", "code", "retrieved_at", "checked_at", "version"):
+                for k in ("mode", "provider", "code", "retrieved_at", "checked_at", "version", "connector_version"):
                     if isinstance(structured.get(k), str) and re.fullmatch(
                         r"[a-z_0-9.+:T-]{1,48}", structured[k]
                     ):
@@ -237,9 +292,11 @@ async def check(tool, args, read_all=False):
                     failed = True
                 failed |= structured.get("ok") is False or structured.get("success") is False
             if read_all and not failed:
-                if not structured.get("complete") or structured.get("run_id") != args["run_id"]:
+                if not structured.get("complete") or (
+                    "run_id" in args and structured.get("run_id") != args["run_id"]
+                ):
                     raise RuntimeError("Полная выгрузка не подтверждена.")
-                run = args["run_id"]
+                run = structured["run_id"]
                 records = []
                 for index in range(1, structured["documents_found"] + 1):
                     offset = 0
@@ -272,6 +329,17 @@ async def check(tool, args, read_all=False):
                     item = part["document"]
                     if digest.hexdigest() != item["txt_sha256"] or not item["read_complete"]:
                         raise RuntimeError(f"Не совпадает текст документа {index}.")
+                    if "identity" in structured:
+                        mark = item["identity"]
+                        review = index in call["review_indices"]
+                        if (
+                            mark not in call["identity_counts"]
+                            or review != (mark in {"mixed", "mismatch"})
+                            or item["review_required"] is not review
+                            or item["exclude_from_findings"] is not review
+                            or (index in structured["identity"]["excluded_indices"]) != review
+                        ):
+                            raise RuntimeError(f"Не подтверждена отметка документа {index}.")
                     records.append(
                         dict(
                             index=index,
@@ -280,8 +348,14 @@ async def check(tool, args, read_all=False):
                             chunks=chunks,
                             txt_sha256=digest.hexdigest(),
                             verified=True,
+                            identity=item.get("identity"),
+                            exclude_from_findings=item.get("exclude_from_findings"),
                         )
                     )
+                if "identity" in structured:
+                    from collections import Counter
+                    if dict(Counter(i["identity"] for i in records)) != call["identity_counts"]:
+                        raise RuntimeError("Сводка совпадений расходится с документами.")
                 call["readback"] = records
                 call["verified_texts"] = len(records)
                 call["verified_pages"] = sum(r["pages"] for r in records)
@@ -306,7 +380,20 @@ def main():
     parser.add_argument(
         "--read-all", action="store_true", help="Проверить чтение каждого текста через kad_batch_status."
     )
+    parser.add_argument(
+        "--follow", action="store_true",
+        help="Дождаться завершения одного запуска kad_case_all или kad_batch_status.",
+    )
+    parser.add_argument(
+        "--export", type=Path, metavar="НОВАЯ_ПАПКА",
+        help="Дождаться завершения, перечитать тексты через MCP и проверить экспорт с ZIP.",
+    )
     opt = parser.parse_args()
+    if opt.export is not None:
+        if (os.path.lexists(opt.export) or os.path.lexists(str(opt.export) + ".zip")
+                or not opt.export.parent.is_dir()):
+            parser.error("Укажите новую папку и свободное имя ZIP в существующем каталоге.")
+        opt.follow = opt.read_all = True
     if opt.call is not None and not re.fullmatch(r"kad_[a-z0-9_]+", opt.call):
         parser.error("Допустим только инструмент kad_*")
     try:
@@ -315,14 +402,27 @@ def main():
         parser.error("Некорректный JSON")
     if not isinstance(args, dict) or (args and opt.call in (None, "kad_status")):
         parser.error("Требуется объект параметров. Для kad_status используется пустой объект.")
-    if opt.read_all and (
-        opt.call != "kad_batch_status" or "run_id" not in args or "document_index" in args
+    if (opt.read_all or opt.follow) and not (
+        (opt.call == "kad_batch_status" and "run_id" in args and "document_index" not in args)
+        or (opt.call == "kad_case_all" and "case_number" in args and opt.follow)
     ):
-        parser.error("Укажите kad_batch_status с параметром run_id.")
+        parser.error("Для пакетного режима нужен kad_batch_status с run_id или kad_case_all с --follow.")
     try:
-        report = asyncio.run(asyncio.wait_for(check(opt.call, args, opt.read_all), timeout=145))
+        report = asyncio.run(asyncio.wait_for(
+            check(opt.call, args, opt.read_all, opt.follow),
+            timeout=9000 if opt.follow else (1800 if opt.read_all else 145),
+        ))
+        if opt.export is not None and report["ok"]:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from export_batch import export, Invalid, KadError
+            call = report["call"]
+            run = Path.home() / ".local/share/kad-arbitr-mcp/runs" / call["run_id"]
+            try:
+                report["export"] = export(run, None, opt.export.absolute())
+            except (Invalid, KadError, OSError, ValueError, TypeError, KeyError):
+                report.update(ok=False, error="Проверка или сохранение экспорта не удались.")
     except TimeoutError:
-        report = {"ok": False, "error": "Codex не завершил проверку за 145 секунд."}
+        report = {"ok": False, "error": "Истекло время ожидания Codex. Проверьте статус по run_id."}
     except RuntimeError as exc:
         report = {"ok": False, "error": str(exc)}
     except (OSError, ValueError, KeyError, TypeError):

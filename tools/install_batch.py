@@ -26,6 +26,7 @@ if not python.is_file() or not (src / "kad-webkit").is_file():
 files = [
     "kad-webkit",
     "kad_archive.py",
+    "kad_identity.py",
     "kad_batch.py",
     "kad_batch_pdf.py",
     "kad_chrome.py",
